@@ -1,90 +1,77 @@
-# Forecasting Oil Prices Using Time Series Models
+# Kenshi · Can a forecast beat yesterday’s price?
 
-This repo contains my end-to-end project on forecasting daily oil prices using a mix of classical time series models, a neural model, and a hybrid mixture model called **Kenshi**.
+Kenshi combines two one-day forecasts. An ARIMA model predicts a return and a
+small PyTorch LSTM predicts a price change. The blend shifts toward the model
+that has made smaller errors recently.
 
-Oil prices are a good stress test for forecasting because the series has sharp swings, disruptions, and regime changes. A model that looks fine during a calm period can fall behind quickly when volatility shifts. For that reason, the project is built like an engineering workflow: establish strong baselines, evaluate them properly with chronological splits, then build a hybrid that can adapt when the relative quality of the baselines changes.
+On the 90-day replay, Kenshi had a **mean absolute error of 0.873** compared
+with **1.205** for carrying forward yesterday’s price. A simple 50/50 blend
+was close at **0.901**. The gap between the two blends is the interesting part.
 
-## What’s in this project
+![Cumulative absolute error for the forecast, equal blend and persistence baseline](benchmark.svg)
 
-### Models
-- **ARMA/ARIMA baseline (from scratch)**  
-  Implemented with explicit ARMA recursion and conditional sum-of-squares (CSS) fitting. Includes grid search over (p,d,q), AIC-based selection, and rolling one-step evaluation.
+## What went wrong in the first version?
 
-- **Delta-LSTM**  
-  A neural model trained to predict next-day **price differences** instead of raw levels to reduce drift and keep rollouts stable.
+The original notebooks let the gate see the target day's price change when
+estimating volatility. Even the first forecast used an initial slice of future
+observations. The scaler and checkpoint selection also overlapped the period
+used to choose the blend. This makes the old scores unsuitable for a clean comparison.
 
-- **Kenshi (Hybrid Mixture)**  
-  A dynamic mixture of a **returns-based ARIMA expert** and the **Delta-LSTM expert**. The mixture weights update over time based on recent squared errors (EWMA memory + softmax gate), with a small bias correction term.  
-  Named after Kenshi Yonezu.
+The [current backtest](backtest.py) fits both experts using the first 350 days.
+It then chooses the gate settings on the next 60 days. Each day, the gate sees
+only the last seven **observed** changes. It records the forecast before
+updating its weights and bias. The [tests](test_backtest.py) change current
+and future prices and check that predictions already issued stay identical.
 
-## Repository structure
+## Reproduce the run
 
-- `CS1_Notebook_1_EDA.ipynb`  
-  Exploratory analysis + diagnostics (stationarity checks, ACF/PACF, volatility behaviour).
+Use Python 3.12 in a clean environment. The experiment runs on CPU. No notebook
+kernel, cloud drive or pretrained weights are required.
 
-- `CS1_Notebook_2_ARMA.ipynb`  
-  ARMA/ARIMA from scratch:
-  - differencing + inversion helpers
-  - ARMA recursion filter
-  - CSS fitting (L-BFGS-B)
-  - (p,d,q) grid search using AIC
-  - rolling 1-step test evaluation
-  - Monte Carlo simulation for forecast intervals
+```sh
+python -m pip install -r requirements.txt
+python -m unittest -v
+python backtest.py --seed 42 --csv predictions42.csv
+python backtest.py --seed 17
+python backtest.py --seed 91
+```
 
-- `CS1_Notebook_3_Delta_LSTM.ipynb`  
-  Delta-LSTM pipeline:
-  - delta construction + scaling
-  - sequence building (lookback = 30)
-  - training loop + gradient clipping
-  - rolling 1-step evaluation
-  - 24-month rollout with residual bootstrap
+The optional CSV contains each date, actual value and all five forecasts. The
+command refuses to overwrite an existing file. For a CPU-only PyTorch install,
+install torch 2.8.0 from the PyTorch CPU index before the requirements step.
 
-- `CS_1_Notebook_4_.ipynb`  
-  Kenshi hybrid:
-  - ARIMA expert on log returns (AIC selection)
-  - pretrained Delta-LSTM expert
-  - Kenshi gate + bias correction
-  - validation grid search for Kenshi hyperparameters
-  - rolling 1-step test comparison
-  - 24-month Monte Carlo hybrid forecast
+## Test results
 
-- `Final_Comparison.ipynb`  
-  Final comparison and visuals:
-  - leaderboard table
-  - winner highlighting
-  - plots (forecast overlay, absolute error, cumulative error)
+The final 90 days run from 5 November 2025 through 2 February 2026. Lower values
+are better. RMSE gives extra weight to large errors. MAE is the average
+absolute miss in the original series units.
 
-## Evaluation setup
+| Model | RMSE · seed 42 | MAE · seed 42 | RMSE · seed 17 | RMSE · seed 91 |
+| --- | ---: | ---: | ---: | ---: |
+| Yesterday | 1.57348 | 1.20511 | 1.57348 | 1.57348 |
+| ARIMA | 1.20381 | 0.95153 | 1.20381 | 1.20381 |
+| Delta-LSTM | 1.18358 | 0.92265 | 1.20603 | 1.19491 |
+| Equal blend | 1.16485 | 0.90073 | 1.16918 | 1.16849 |
+| **Kenshi** | **1.10876** | **0.87251** | **1.11719** | **1.12290** |
 
-All models use rolling one-step-ahead evaluation on a held-out test window: each day’s forecast uses only the history available up to the previous day. This is closer to how the model would work in practice compared to random splits.
+With seed 42 the adaptive blend beat the equal blend on 51 of 90 days.
+With seed 91 it won on only 44, despite a lower overall RMSE. Its largest
+absolute miss with seed 42 was 3.445 on 26 November.
 
-## Outputs
+## Experiment details and limits
 
-The notebooks save:
-- forecast CSVs (including 24-month quantiles for the hybrid)
-- metrics/config pickles (best params, RMSE results, final expert weights)
-
-Paths may need adjusting depending on whether you run locally or in Colab.
-
-## How to run
-
-1. Open the notebooks in order:
-   1) EDA
-   2) ARMA/ARIMA baseline
-   3) Delta-LSTM
-   4) Kenshi hybrid
-   5) Final comparison
-
-2. Update paths for:
-   - the dataset CSV
-   - the pretrained `lstm_delta.pt` (if needed)
-
-3. Run all cells.
-
-## Notes on the 24-month forecast
-
-The long-horizon forecast is generated as a scenario distribution using Monte Carlo simulation and bootstrapped noise, then summarized using median and 95% intervals. It’s best read as a range of plausible outcomes under the model assumptions, not a confident long-term call.
-
-## Author
-
-Keerthivasan Kannan
+- The loader reads the 500 consecutive values embedded in the saved split
+  chart in [Final_Comparison.ipynb](historical/Final_Comparison.ipynb).
+  It parses JSON and checks dates, sizes and positive prices. The original
+  CSV and independent market provenance are unavailable here.
+- ARIMA(2,0,1) uses log returns and updates its state after observing each
+  outcome. The LSTM has 32 hidden units and uses 30 prior changes. Scaling and
+  clipping thresholds are fitted on the training slice. The model trains for
+  60 epochs with Adam and gradient clipping.
+- The gate compares 144 configurations on validation RMSE. Its state carries
+  into the test period. Repeating seeds measures training variability on one
+  previously inspected series. A second market or time window would be needed
+  to test generalization.
+- [Historical files](historical/) preserve the original exploration and
+  long-horizon scenarios. The results above come solely from the one-day
+  Python backtest. The long-horizon CSV has no role in scoring.
